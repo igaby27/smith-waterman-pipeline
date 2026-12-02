@@ -8,8 +8,8 @@ For every utterance present in both manifests, it aligns the words of manifest 1
 
 - how similar the two transcripts are (`sw_norm`, `coverage_*`);
 - the aligned text of the whole utterance, with every disagreement tagged (`alignment`);
-- optionally, the words that were not matched, with their timestamps (`--redirect-unaligned`);
-- optionally, the utterances whose similarity falls in a given range (`--redirect`, `--create-manifests`).
+- optionally, the words that were not matched, with their timestamps (`output.redirect_unaligned`);
+- optionally, the utterances whose similarity falls in a given range (`output.redirect`, `output.create_manifests`).
 
 Utterances are paired by `audio_filepath`. The input is expected to be **already normalized** (numbers spelled out, lowercase, diacritics unified, no punctuation); the script compares words exactly as they are.
 
@@ -28,12 +28,12 @@ It uses a **local** alignment so that a long section where one model failed (for
 ## How it works
 
 1. **Read:** both manifests are read in step. If the files are not in the same order, manifest 2 is indexed by `audio_filepath` and looked up.
-2. **Extract words** from `--field` (and `--field2` for manifest 2). With `--timestamps-field`, each text word also gets a time (see below).
+2. **Extract words** from `input.field` (and `input.field2` for manifest 2). With `input.timestamps_field`, each text word also gets a time (see below).
 3. **Score every word pair:**
-   - identical words (and at the same time, when times are available): `--match`;
-   - anything else: `--mismatch`;
-   - a word with no partner: `--gap`.
-4. **Smith-Waterman** finds the best-scoring local region. With `--max-segments` greater than 1 it repeats the search on the words not yet used.
+   - identical words (and at the same time, when times are available): `scoring.match`;
+   - anything else: `scoring.mismatch`;
+   - a word with no partner: `scoring.gap`.
+4. **Smith-Waterman** finds the best-scoring local region. With `segments.max_segments` greater than 1 it repeats the search on the words not yet used.
 5. **Build the full-utterance `alignment`** from the segments: matched words are kept as plain text and everything else is tagged.
 
 ### Operations in a segment
@@ -49,14 +49,14 @@ It uses a **local** alignment so that a long section where one model failed (for
 
 Used only when both sides have timestamps. Two words are at the same time if **either**:
 
-- their overlap is at least `--min-containment` of the duration of the shorter word, **or**
-- their midpoints are at most `--error-ms` apart.
+- their overlap is at least `same_time.min_containment` of the duration of the shorter word, **or**
+- their midpoints are at most `same_time.error_ms` apart.
 
-Identical words that are not at the same time count as a mismatch. This is the same rule as in `get-tuples-from-smith-waterman.py`; use the same `--error-ms` in both scripts.
+Identical words that are not at the same time count as a mismatch. This is the same rule as in `get-tuples-from-smith-waterman.py`; use the same value as `--error-ms` in that script.
 
 Both models report times in steps of 80 ms and draw word boundaries differently (one has words running into each other, the other has tight words), so start times alone are not a reliable test. Midpoints and overlap are.
 
-### Timestamps for text fields (`--timestamps-field`)
+### Timestamps for text fields (`input.timestamps_field`)
 
 `pred_text` has no times, but the `word` list does. The script maps each `pred_text` word to the `word` entry it was spoken as, so the literal words are aligned but the times come from the audio alignment. Words that share one timed entry (for example "două sute treizeci și unu" from `231`) all get that entry's time span. Text words with no timed counterpart take the previous word's time.
 
@@ -80,7 +80,7 @@ JSONL manifests with at least `audio_filepath` and the field(s) you align:
 
 ## Output
 
-### Main output (`-o`), one line per utterance
+### Main output (`output.path`), one line per utterance
 
 | Field | Meaning |
 |---|---|
@@ -95,7 +95,7 @@ JSONL manifests with at least `audio_filepath` and the field(s) you align:
 | `alignment` | whole utterance as one tagged string (see above) |
 | `alignment_items` | the same as a list of `{op, word_1, word_2, time_1, time_2}` with `op` in `match`, `don't match`, `only in 1`, `only in 2` |
 
-### Unaligned file (`--redirect-unaligned`), one line per utterance that has unmatched words
+### Unaligned file (`output.redirect_unaligned`), one line per utterance that has unmatched words
 
 | Field | Meaning |
 |---|---|
@@ -106,111 +106,126 @@ JSONL manifests with at least `audio_filepath` and the field(s) you align:
 
 Note that `manifest1` / `manifest2` also contain the words of a mismatch, so they are a superset of what `alignment` tags as `only in`.
 
-## Arguments
+## Configuration
 
-### Positional
+All settings live in [conf/smith_waterman.yaml](conf/smith_waterman.yaml) and are loaded with Hydra. Edit the file, or override any value on the command line as `section.key=value`. Other things to know:
 
-| Argument | Description |
-|---|---|
-| `manifest1` | First manifest (JSONL). |
-| `manifest2` | Second manifest (JSONL). |
+- A copy of the resolved configuration is saved next to the main output as `<output>.config.yaml`, so every output file records the settings that produced it.
+- `--config-name NAME` runs `conf/NAME.yaml` instead, so each experiment can have its own file.
+- `--cfg job` prints the resolved configuration without running anything.
+- Relative paths are resolved from the directory you run the command in.
+- `null` means "use the default described in the table".
+- Hydra creates no `outputs/` or `.hydra/` folders; the YAML turns them off.
 
-### Fields
+### input
 
-| Option | Default | Description |
+| Key | Default | Description |
 |---|---|---|
-| `--field` | `pred_text` | Field to align. A string, or a `{word,start,end}` list such as `word`. |
-| `--field2` | same as `--field` | Field in manifest 2, if it has a different name. |
-| `--timestamps-field` | none | Timed list (for example `word`) used to give times to the words of a plain-text `--field`. |
+| `input.manifest1` | set in the YAML | First manifest (JSONL). |
+| `input.manifest2` | set in the YAML | Second manifest (JSONL). |
+| `input.field` | `pred_text` | Field to align. A string, or a `{word,start,end}` list such as `word`. |
+| `input.field2` | `null` (same as `field`) | Field in manifest 2, if it has a different name. |
+| `input.timestamps_field` | `word` | Timed list used to give times to the words of a plain-text `field`. `null` means no timestamps. |
 
-### Scoring
+### scoring
 
-| Option | Default | Description |
+| Key | Default | Description |
 |---|---|---|
-| `--match` | `2.0` | Score for identical words (at the same time, if times are available). |
-| `--mismatch` | `-1.0` | Score for different words. |
-| `--gap` | `-1.0` | Penalty for a word with no partner. |
+| `scoring.match` | `2.0` | Score for identical words (at the same time, if times are available). |
+| `scoring.mismatch` | `-1.0` | Score for different words. |
+| `scoring.gap` | `-1.0` | Penalty for a word with no partner. |
 
-`sw_norm` is divided by `--match`, so a perfect alignment gives 1.0 for any value. Changing the ratio between match and the two penalties changes which alignment wins; the paper "Spoken-Term Discovery using Discrete Speech Units" uses +1 / -1 / -1.
+`sw_norm` is divided by `scoring.match`, so a perfect alignment gives 1.0 for any value. Changing the ratio between match and the two penalties changes which alignment wins; the paper "Spoken-Term Discovery using Discrete Speech Units" uses +1 / -1 / -1.
 
-### Same-time rule
+### same_time
 
-| Option | Default | Description |
+| Key | Default | Description |
 |---|---|---|
-| `--error-ms` | `200` | Words are at the same time if their midpoints are at most this many ms apart. |
-| `--min-containment` | `0.3` | Words are at the same time if they overlap by at least this fraction of the shorter word. |
+| `same_time.error_ms` | `200` | Words are at the same time if their midpoints are at most this many ms apart. |
+| `same_time.min_containment` | `0.3` | Words are at the same time if they overlap by at least this fraction of the shorter word. |
 
-### Segments
+### segments
 
-| Option | Default | Description |
+| Key | Default | Description |
 |---|---|---|
-| `--max-segments` | `1` | Number of local alignments per utterance (repeated search). On SpeD vs canary, 3 segments recovered only about 30 words in 47,000, so `1` is enough. If you raise it, also raise `--min-words`. |
-| `--min-words` | `1` | Minimum matched words for a segment to be accepted. The search stops at the first segment that is smaller or overlaps one already found. Use `3` or more with `--max-segments` above 1. |
+| `segments.max_segments` | `1` | Number of local alignments per utterance (repeated search). On SpeD vs canary, 3 segments recovered only about 30 words in 47,000, so `1` is enough. If you raise it, also raise `min_words`. |
+| `segments.min_words` | `1` | Minimum matched words for a segment to be accepted. The search stops at the first segment that is smaller or overlaps one already found. Use `3` or more with `max_segments` above 1. |
 
-### Output files
+### output
 
-| Option | Default | Description |
+| Key | Default | Description |
 |---|---|---|
-| `-o`, `--output` | `sw_<manifest1>__<manifest2>__<field>.jsonl` next to the script | Main output. |
-| `--redirect-unaligned` | off | Also write the unaligned-words file. |
-| `--unaligned-output` | `<output>_unaligned.jsonl` | Path of the unaligned-words file. |
-| `--redirect` (alias `--reddirect`) | off | Also write the full result lines whose `sw_norm` is inside `--interval` to a separate file. Requires `--interval`. |
-| `--interval LOW-HIGH` | none | Inclusive `sw_norm` range, for example `0.4-0.6`. Required by `--redirect` and `--create-manifests`. |
-| `--redirect-output` | `<output>_sw_norm_LOW-HIGH.jsonl` | Path of the redirected file. |
-| `--create-manifests` | off | Write two new manifests `{audio_filepath, duration, text}`, one per input, with the utterances whose `sw_norm` is inside `--interval`. `text` is the aligned field. Requires `--interval`. |
-| `--manifests-dir` | folder of `--output` | Folder for the two new manifests (named `<input>_sw_norm_LOW-HIGH.jsonl`). Refuses to overwrite an input. |
+| `output.path` | `null` (`sw_<manifest1>__<manifest2>__<field>.jsonl` next to the script) | Main output. |
+| `output.redirect_unaligned` | `true` | Also write the unaligned-words file. |
+| `output.unaligned_path` | `null` (`<output>_unaligned.jsonl`) | Path of the unaligned-words file. |
+| `output.redirect` | `false` | Also write the full result lines whose `sw_norm` is inside `interval` to a separate file. Requires `interval`. |
+| `output.redirect_path` | `null` (`<output>_sw_norm_LOW-HIGH.jsonl`) | Path of the redirected file. |
+| `output.create_manifests` | `false` | Write two new manifests `{audio_filepath, duration, text}`, one per input, with the utterances whose `sw_norm` is inside `interval`. `text` is the aligned field. Requires `interval`. |
+| `output.manifests_dir` | `null` (folder of the main output) | Folder for the two new manifests (named `<input>_sw_norm_LOW-HIGH.jsonl`). Refuses to overwrite an input. |
+| `output.interval` | `null` | Inclusive `sw_norm` range `[LOW, HIGH]`, for example `[0.4, 0.6]`. Required by `redirect` and `create_manifests`. |
 
-### Performance and testing
+On the command line, quote lists so the shell leaves them alone: `'output.interval=[0.4,0.6]'`.
 
-| Option | Default | Description |
+### run
+
+| Key | Default | Description |
 |---|---|---|
-| `--workers` | CPU count minus 2 | Worker processes. |
-| `--max-lines` | all | Stop after N lines of manifest 1 (for quick tests). |
+| `run.workers` | `null` (CPU count minus 2) | Worker processes. |
+| `run.max_lines` | `null` (all) | Stop after N lines of manifest 1 (for quick tests). |
 
 ## Examples
 
-Compare the `pred_text` of two models, using the `word` field for times, and keep the unaligned words:
+Run with the settings in the YAML (SpeD vs canary, `pred_text` with times from `word`, unaligned words kept):
 
 ```bash
-python smith-waterman/smith_waterman.py \
-  Transcript_normalized/SpeD-GabiP/FULL_SPED-RO-parakeet-GabiP.jsonl \
-  Transcript_normalized/canary-1b-v2/normalized_canary-v2.jsonl \
-  --field pred_text --timestamps-field word \
-  --error-ms 200 --min-containment 0.3 \
-  -o smith-waterman/sw_SpeD_canary.jsonl \
-  --redirect-unaligned \
-  --unaligned-output smith-waterman/misaligned-with-timestamps/SpeD-GabiP-canary.jsonl
+cd smith-waterman
+python smith_waterman.py
+```
+
+Quick test on the first 1,000 lines, written to a temporary file:
+
+```bash
+python smith_waterman.py run.max_lines=1000 output.path=/tmp/test.jsonl
+```
+
+Another pair of manifests and a different time tolerance:
+
+```bash
+python smith_waterman.py input.manifest1=A.jsonl input.manifest2=B.jsonl same_time.error_ms=150
 ```
 
 Align the timed `word` lists directly:
 
 ```bash
-python smith-waterman/smith_waterman.py A.jsonl B.jsonl --field word
+python smith_waterman.py input.field=word input.timestamps_field=null
 ```
 
 Plain text only, no timing:
 
 ```bash
-python smith-waterman/smith_waterman.py A.jsonl B.jsonl --field pred_text
+python smith_waterman.py input.timestamps_field=null
 ```
 
 Select utterances where the models mostly agree and write them as new manifests:
 
 ```bash
-python smith-waterman/smith_waterman.py A.jsonl B.jsonl --interval 0.8-1 --create-manifests --manifests-dir out/
+python smith_waterman.py 'output.interval=[0.8,1.0]' output.create_manifests=true output.manifests_dir=out/
 ```
 
-Quick test on the first 1,000 lines:
+Keep one configuration per experiment:
 
 ```bash
-python smith-waterman/smith_waterman.py A.jsonl B.jsonl --field pred_text --timestamps-field word --max-lines 1000 -o /tmp/test.jsonl
+cp conf/smith_waterman.yaml conf/sped_vs_eek.yaml   # edit it, then:
+python smith_waterman.py --config-name sped_vs_eek
 ```
 
 At the end the script prints the number of utterances written, the unaligned and redirected counts, the number of utterances missing in manifest 2, the mean `sw_norm` and `coverage_1`, and a histogram of `sw_norm` in five buckets.
 
+It stops with a message if a manifest is missing, if `output.interval` is not `[LOW, HIGH]` with `LOW <= HIGH`, or if `redirect` / `create_manifests` is set without an `interval`. A misspelled key is rejected by Hydra.
+
 ## Requirements
 
-- Python with `numpy` (required).
+- Python with `numpy` and `hydra-core` (with `omegaconf`), both required.
 - `numba` (optional): speeds up the alignment a lot.
 - `tqdm` (optional): progress bar.
 
@@ -219,10 +234,10 @@ The `nemo` conda environment has everything needed. `num2words` and `normalize_t
 ## Limitations
 
 - **Normalization is not done here.** `Kosovo,` and `kosovo` are different words. Normalize the input first.
-- **Local alignment keeps one region by default.** Identical, same-time words outside the best region are tagged `only in 1` / `only in 2`. On 1,000 SpeD vs canary utterances this affected about 3.7% of the tagged words (384 of 10,255). `--max-segments` does not fix it; a global pass over the leftover words would.
+- **Local alignment keeps one region by default.** Identical, same-time words outside the best region are tagged `only in 1` / `only in 2`. On 1,000 SpeD vs canary utterances this affected about 3.7% of the tagged words (384 of 10,255). `segments.max_segments` does not fix it; a global pass over the leftover words would.
 - **`sw_norm`, `coverage_*` and `segments` describe the Smith-Waterman region only,** while `alignment` covers the whole utterance.
 - **Timestamps of text words are borrowed.** If the `word` list and `pred_text` disagree a lot, the borrowed times can be off for the disputed words.
-- **Segments in a different order in the two texts** are not prevented. They were not seen on the tested data, but downstream scripts that pair words by position should use `--max-segments 1`.
+- **Segments in a different order in the two texts** are not prevented. They were not seen on the tested data, but downstream scripts that pair words by position should use `segments.max_segments=1`.
 
 ## Related scripts
 
@@ -230,4 +245,4 @@ The `nemo` conda environment has everything needed. `num2words` and `normalize_t
 |---|---|
 | `unaligned_app.py` | Streamlit timeline of the unaligned words. |
 | `count_unaligned_words.py` | Per-model counts of words the other model did not say. |
-| `get-tuples-from-smith-waterman.py` | `(word_1, word_2, time_1, time_2)` tuples from the unaligned file; use the same `--error-ms`. |
+| `get-tuples-from-smith-waterman.py` | `(word_1, word_2, time_1, time_2)` tuples from the unaligned file; use the same value as `same_time.error_ms`. |

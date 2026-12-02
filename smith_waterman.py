@@ -2,16 +2,16 @@
 
 Utterances are paired by `audio_filepath`. Words are compared exactly as they are (no
 normalization; the input is expected to be normalized already):
-  identical words                  -> --match     (M)
-  otherwise                        -> --mismatch  (X)
-  word present in only one output  -> --gap       (D = only in manifest 1, I = only in manifest 2)
+  identical words                  -> scoring.match     (M)
+  otherwise                        -> scoring.mismatch  (X)
+  word present in only one output  -> scoring.gap       (D = only in manifest 1, I = only in manifest 2)
 
-With timestamps (a {"word", "start", "end"} list as --field, or --timestamps-field), two words are
-at the same time when their overlap is at least --min-containment of the shorter word OR their
-midpoints are at most --error-ms apart (same rule as get-tuples-from-smith-waterman.py).
+With timestamps (a {"word", "start", "end"} list as input.field, or input.timestamps_field), two words
+are at the same time when their overlap is at least same_time.min_containment of the shorter word OR
+their midpoints are at most same_time.error_ms apart (same rule as get-tuples-from-smith-waterman.py).
 Identical words that are not at the same time are mismatches.
 
-With --timestamps-field, the words come from a text field (e.g. pred_text) and each one takes
+With input.timestamps_field, the words come from a text field (e.g. pred_text) and each one takes
 the time of the timed word it was spoken as (e.g. all of "două sute treizeci și unu" get the
 time of "231").
 
@@ -22,12 +22,12 @@ Every result has an "alignment" string over the whole utterance and the same as 
   <only in 1: ...>        only in manifest 1 (also one side of a mismatch that is not at the same time)
   <only in 2: ...>        only in manifest 2
 
-Example:
-  python smith_waterman.py A.jsonl B.jsonl --field pred_text -o sw.jsonl
-  python smith_waterman.py A.jsonl B.jsonl --field word --max-segments 5 --min-words 3
-  python smith_waterman.py A.jsonl B.jsonl --field pred_text --timestamps-field word --redirect-unaligned
+Configuration lives in conf/smith_waterman.yaml (Hydra); any value can be overridden on the command line:
+  python smith_waterman.py
+  python smith_waterman.py run.max_lines=1000 output.path=/tmp/test.jsonl
+  python smith_waterman.py input.field=word input.timestamps_field=null segments.max_segments=5 segments.min_words=3
+  python smith_waterman.py --config-name my_run
 """
-import argparse
 import json
 import os
 import re
@@ -36,7 +36,9 @@ from contextlib import nullcontext
 from difflib import SequenceMatcher
 from multiprocessing import Pool
 
+import hydra
 import numpy as np
+from omegaconf import DictConfig, OmegaConf
 
 try:
     from numba import njit
@@ -373,106 +375,72 @@ def pairs(man1, man2, stats, max_lines):
             yield line1, f2.readline().decode("utf-8")
 
 
-def parse_interval(text):
-    try:
-        lo, hi = (float(x) for x in text.split("-"))
-    except ValueError:
-        raise argparse.ArgumentTypeError(f"expected LOW-HIGH, e.g. 0.4-0.6, got '{text}'")
-    if lo > hi:
-        raise argparse.ArgumentTypeError(f"LOW must be <= HIGH, got '{text}'")
-    return lo, hi
+def fail(msg):
+    sys.exit(f"error: {msg}")
 
 
-def main():
-    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument("manifest1")
-    p.add_argument("manifest2")
-    p.add_argument("--field", default="pred_text", help="Field to align (default: pred_text). "
-                   "A list of {word,start,end} dicts (e.g. 'word') enables the timing check.")
-    p.add_argument("--field2", default=None, help="Field in manifest 2 if different (default: same as --field)")
-    p.add_argument("--timestamps-field", default=None,
-                   help="Timed field ({word,start,end} list, e.g. 'word') to take timestamps from when --field "
-                        "is plain text (e.g. pred_text); words and output text still come from --field")
-    p.add_argument("-o", "--output", default=None, help="Output JSONL (default: next to this script)")
-    p.add_argument("--match", type=float, default=2.0)
-    p.add_argument("--mismatch", type=float, default=-1.0)
-    p.add_argument("--gap", type=float, default=-1.0)
-    p.add_argument("--error-ms", type=float, default=200.0,
-                   help="Same time: max midpoint distance in ms when containment is below --min-containment "
-                        "(default 200)")
-    p.add_argument("--min-containment", type=float, default=0.3,
-                   help="Same time: min overlap / shorter word duration (default 0.3)")
-    p.add_argument("--max-segments", type=int, default=1, help="Local alignments per utterance (repeated SW)")
-    p.add_argument("--min-words", type=int, default=1, help="Min matched words for a segment")
-    p.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 2))
-    p.add_argument("--max-lines", type=int, default=None, help="Stop after N lines (quick tests)")
-    p.add_argument("--redirect", "--reddirect", action="store_true",
-                   help="Also write results whose sw_norm is inside --interval to a separate file")
-    p.add_argument("--interval", type=parse_interval, default=None,
-                   help="sw_norm interval LOW-HIGH, inclusive (e.g. 0.4-0.6); required with --redirect")
-    p.add_argument("--redirect-output", default=None,
-                   help="File for redirected lines (default: <output>_sw_norm_LOW-HIGH.jsonl)")
-    p.add_argument("--create-manifests", action="store_true",
-                   help="Write 2 new manifests {audio_filepath, duration, text} with the utterances whose "
-                        "sw_norm is inside --interval (text = the aligned --field)")
-    p.add_argument("--manifests-dir", default=None,
-                   help="Folder for --create-manifests output (default: folder of --output)")
-    p.add_argument("--redirect-unaligned", action="store_true",
-                   help="Write, per utterance, the words of both manifests that are not matched (M) "
-                        "in any segment, with their timestamps")
-    p.add_argument("--unaligned-output", default=None,
-                   help="File for --redirect-unaligned (default: <output>_unaligned.jsonl)")
-    args = p.parse_args()
-    if (args.redirect or args.create_manifests) and args.interval is None:
-        p.error("--redirect / --create-manifests require --interval, e.g. --interval 0.8-1")
+@hydra.main(version_base=None, config_path="conf", config_name="smith_waterman")
+def main(cfg: DictConfig) -> None:
+    inp, scoring, same_time, seg, o, run = cfg.input, cfg.scoring, cfg.same_time, cfg.segments, cfg.output, cfg.run
+    man1, man2 = inp.manifest1, inp.manifest2
 
-    for path in (args.manifest1, args.manifest2):
+    lo = hi = None
+    if o.interval is not None:
+        if len(o.interval) != 2 or o.interval[0] > o.interval[1]:
+            fail("output.interval must be [LOW, HIGH] with LOW <= HIGH, e.g. [0.4, 0.6]")
+        lo, hi = float(o.interval[0]), float(o.interval[1])
+    if (o.redirect or o.create_manifests) and lo is None:
+        fail("output.redirect / output.create_manifests require output.interval, e.g. [0.8, 1.0]")
+
+    for path in (man1, man2):
         if not os.path.isfile(path):
-            p.error(f"File not found: {path}")
-    field2 = args.field2 or args.field
-    out = args.output or os.path.join(
+            fail(f"File not found: {path}")
+    field2 = inp.field2 or inp.field
+    out = o.path or os.path.join(
         os.path.dirname(os.path.abspath(__file__)),
-        f"sw_{os.path.splitext(os.path.basename(args.manifest1))[0]}__"
-        f"{os.path.splitext(os.path.basename(args.manifest2))[0]}__{args.field}.jsonl")
+        f"sw_{os.path.splitext(os.path.basename(man1))[0]}__"
+        f"{os.path.splitext(os.path.basename(man2))[0]}__{inp.field}.jsonl")
     os.makedirs(os.path.dirname(os.path.abspath(out)), exist_ok=True)
-    lo, hi = args.interval or (None, None)
     redirect_out = None
-    if args.redirect:
-        redirect_out = args.redirect_output or f"{os.path.splitext(out)[0]}_sw_norm_{lo:g}-{hi:g}.jsonl"
+    if o.redirect:
+        redirect_out = o.redirect_path or f"{os.path.splitext(out)[0]}_sw_norm_{lo:g}-{hi:g}.jsonl"
         os.makedirs(os.path.dirname(os.path.abspath(redirect_out)), exist_ok=True)
     man_outs = None
-    if args.create_manifests:
-        mdir = args.manifests_dir or os.path.dirname(os.path.abspath(out))
+    if o.create_manifests:
+        mdir = o.manifests_dir or os.path.dirname(os.path.abspath(out))
         os.makedirs(mdir, exist_ok=True)
-        stems = [os.path.splitext(os.path.basename(m))[0] for m in (args.manifest1, args.manifest2)]
+        stems = [os.path.splitext(os.path.basename(m))[0] for m in (man1, man2)]
         if stems[0] == stems[1]:
             stems = [f"{stems[0]}_1", f"{stems[1]}_2"]
         man_outs = [os.path.join(mdir, f"{s}_sw_norm_{lo:g}-{hi:g}.jsonl") for s in stems]
-        if any(os.path.abspath(m) in map(os.path.abspath, (args.manifest1, args.manifest2)) for m in man_outs):
-            p.error("--create-manifests would overwrite an input manifest; use --manifests-dir")
+        if any(os.path.abspath(m) in map(os.path.abspath, (man1, man2)) for m in man_outs):
+            fail("output.create_manifests would overwrite an input manifest; set output.manifests_dir")
     unaligned_out = None
-    if args.redirect_unaligned:
-        unaligned_out = args.unaligned_output or f"{os.path.splitext(out)[0]}_unaligned.jsonl"
+    if o.redirect_unaligned:
+        unaligned_out = o.unaligned_path or f"{os.path.splitext(out)[0]}_unaligned.jsonl"
         os.makedirs(os.path.dirname(os.path.abspath(unaligned_out)), exist_ok=True)
+    OmegaConf.save(cfg, f"{os.path.splitext(out)[0]}.config.yaml")
 
-    cfg = {"field1": args.field, "field2": field2, "match": args.match,
-           "mismatch": args.mismatch, "gap": args.gap,
-           "error_sec": args.error_ms / 1000.0, "min_containment": args.min_containment,
-           "max_segments": args.max_segments, "min_words": args.min_words,
-           "create_manifests": args.create_manifests, "unaligned": args.redirect_unaligned,
-           "ts_field": args.timestamps_field}
+    worker_cfg = {"field1": inp.field, "field2": field2, "match": float(scoring.match),
+                  "mismatch": float(scoring.mismatch), "gap": float(scoring.gap),
+                  "error_sec": float(same_time.error_ms) / 1000.0,
+                  "min_containment": float(same_time.min_containment),
+                  "max_segments": int(seg.max_segments), "min_words": int(seg.min_words),
+                  "create_manifests": bool(o.create_manifests), "unaligned": bool(o.redirect_unaligned),
+                  "ts_field": inp.timestamps_field}
+    workers = run.workers or max(1, (os.cpu_count() or 2) - 2)
 
     stats = {"unparsable": 0, "missing_in_2": 0}
     written, norm_sum, cov_sum, n_segments, n_both_empty, redirected, kept = 0, 0.0, 0.0, 0, 0, 0, 0
     n_unaligned = 0
     buckets = np.zeros(5, dtype=np.int64)
-    with Pool(args.workers, initializer=init_worker, initargs=(cfg,)) as pool, \
+    with Pool(workers, initializer=init_worker, initargs=(worker_cfg,)) as pool, \
             open(out, "w", encoding="utf-8") as fout, \
             (open(redirect_out, "w", encoding="utf-8") if redirect_out else nullcontext()) as fred, \
             (open(man_outs[0], "w", encoding="utf-8") if man_outs else nullcontext()) as fm1, \
             (open(man_outs[1], "w", encoding="utf-8") if man_outs else nullcontext()) as fm2, \
             (open(unaligned_out, "w", encoding="utf-8") if unaligned_out else nullcontext()) as fun:
-        for res in tqdm(pool.imap(process_pair, pairs(args.manifest1, args.manifest2, stats, args.max_lines),
+        for res in tqdm(pool.imap(process_pair, pairs(man1, man2, stats, run.max_lines),
                                   chunksize=256), desc="Aligning", unit="utt"):
             if res is None:
                 stats["unparsable"] += 1

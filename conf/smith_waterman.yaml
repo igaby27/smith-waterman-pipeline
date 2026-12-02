@@ -1,0 +1,85 @@
+# Configuration for smith_waterman.py
+#
+#   python smith_waterman.py                                  # run with this file as it is
+#   python smith_waterman.py run.max_lines=1000               # override one value for a quick test
+#   python smith_waterman.py same_time.error_ms=150 output.path=/tmp/test.jsonl
+#   python smith_waterman.py --config-name my_run             # use conf/my_run.yaml instead
+#
+# Relative paths are resolved from the directory you run the command in.
+# A copy of the resolved configuration is saved next to the main output as <output>.config.yaml.
+
+defaults:
+  - _self_
+  - override hydra/hydra_logging: disabled
+  - override hydra/job_logging: disabled
+
+hydra:
+  output_subdir: null   # do not create a .hydra folder
+  run:
+    dir: .              # do not create an outputs/<date>/<time> folder
+
+# ---------------------------------------------------------------------------
+# What to align
+# ---------------------------------------------------------------------------
+input:
+  manifest1: /home/gion/asr_workspace/Transcript_normalized/SpeD-GabiP/FULL_SPED-RO-parakeet-GabiP.jsonl
+  manifest2: /home/gion/asr_workspace/Transcript_normalized/canary-1b-v2/normalized_canary-v2.jsonl
+  # Field to align: a string (e.g. pred_text) or a {word,start,end} list (e.g. word).
+  field: pred_text
+  # Field in manifest 2 if it has a different name. null = same as `field`.
+  field2: null
+  # Timed {word,start,end} list that gives times to the words of a plain-text `field`.
+  # null = no timestamps (unless `field` is itself a timed list).
+  timestamps_field: word
+
+# ---------------------------------------------------------------------------
+# Smith-Waterman scores
+# ---------------------------------------------------------------------------
+scoring:
+  match: 2.0       # identical words (at the same time, when times are available)
+  mismatch: -1.0   # different words
+  gap: -1.0        # a word with no partner
+
+# ---------------------------------------------------------------------------
+# "Same time" rule: overlap >= min_containment of the shorter word OR midpoints <= error_ms apart.
+# Use the same error_ms in get-tuples-from-smith-waterman.py.
+# ---------------------------------------------------------------------------
+same_time:
+  error_ms: 200
+  min_containment: 0.3
+
+# ---------------------------------------------------------------------------
+# Local alignments per utterance
+# ---------------------------------------------------------------------------
+segments:
+  max_segments: 1   # 1 is enough for SpeD vs canary; if you raise it, also raise min_words
+  min_words: 1      # minimum matched words for a segment to be accepted
+
+# ---------------------------------------------------------------------------
+# Output files (null = derived default)
+# ---------------------------------------------------------------------------
+output:
+  # Main result. null = sw_<manifest1>__<manifest2>__<field>.jsonl next to the script.
+  path: null
+
+  # Words that are not matched, per utterance, with their timestamps.
+  redirect_unaligned: true
+  unaligned_path: null        # null = <output>_unaligned.jsonl
+
+  # Also write the result lines whose sw_norm is inside `interval` to a separate file.
+  redirect: false
+  redirect_path: null         # null = <output>_sw_norm_LOW-HIGH.jsonl
+
+  # Also write two new manifests {audio_filepath, duration, text} with the utterances inside `interval`.
+  create_manifests: false
+  manifests_dir: null         # null = folder of the main output
+
+  # sw_norm range [LOW, HIGH], inclusive, e.g. [0.4, 0.6]. Required by `redirect` and `create_manifests`.
+  interval: null
+
+# ---------------------------------------------------------------------------
+# Execution
+# ---------------------------------------------------------------------------
+run:
+  workers: null     # null = CPU count minus 2
+  max_lines: null   # stop after N lines of manifest 1 (quick tests); null = all
